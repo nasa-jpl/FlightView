@@ -8,6 +8,7 @@
 #include <ostream>
 #include <string>
 #include <iostream>
+#include <iomanip>
 #include <fstream>
 #include <chrono>
 
@@ -51,6 +52,7 @@ static int cudaDeviceNumberStatic = 0;
 #include "fileformats.h"
 #include "rtpnextgen.hpp"
 #include "rtpcamera.hpp"
+#include "../../flightappstatustypes.h"
 
 #define takeMessageSize (1024)
 
@@ -191,6 +193,13 @@ class acquire {
     basicGPS_t *basicGPSData = NULL;
     bool haveGPSDataPointer = false;
 
+    flightAppStatus_t ownedFrameHealth;           // fallback, always valid
+    flightAppStatus_t *frameHealth = &ownedFrameHealth;
+    uint32_t fhLastFrameCount = 0;
+    uint32_t fhLastPpsCount = 0;
+    std::chrono::steady_clock::time_point fhLastPpsChangeTime; // when the PPS counter last advanced
+    bool fhFirstFrame = true;
+
 public:
     acquire(int channel_num = 0, int number_of_buffers = 64,
                 int filter_refresh_rate = 10, bool runStdDev = true);
@@ -202,6 +211,7 @@ public:
     void start();
     void changeOptions(takeOptionsType options);
     void acceptGPSDataPtr(basicGPS_t *basicGPSDataIn);
+    void acceptFrameHealthPtr(flightAppStatus_t *p);
     void setReadDirectory(const char* directory);
     camControlType* getCamControl();
     dark_subtraction_filter* dsf;
@@ -278,8 +288,13 @@ public:
     bool std_dev_ready();
     std::vector<float> * getHistogramBins();
     FFT_t getFFTtype();
-    bool haveMessage = false;
-    char messagePasser[takeMessageSize] = {'\0'};
+
+    // Thread-safe retrieval of a pending status/warning/error message, populated by
+    // errorMessage()/warningMessage()/statusMessage() from the acquisition thread.
+    // Returns false (leaving out untouched) if no message is pending, or if the
+    // message lock could not be acquired within timeoutMs -- callers should not block
+    // on this, so a miss just means try again on the next poll.
+    bool tryGetMessage(std::string &out, int timeoutMs = 2);
 
 private:
     // PDV Camera Link:
@@ -328,11 +343,21 @@ private:
     void errorMessage(const char* message);
     void errorMessage(std::ostringstream &message);
     void warningMessage(const char* message);
+    void warningMessage(std::ostringstream &message);
     void statusMessage(const char* message);
     void errorMessage(const string message);
     void warningMessage(const string message);
     void statusMessage(const string message);
     void statusMessage(std::ostringstream &message);
+    void printFrameHex(const uint8_t *data, int numBytes);
+
+    // Shared with tryGetMessage(), which is called from a different thread (frameWorker).
+    // Writers here must never block data acquisition, so pushMessage() only ever
+    // *tries* to take messageMutex for a short timeout and drops the message on failure.
+    void pushMessage(const std::string &text, int timeoutMs = 2);
+    bool haveMessage = false;
+    char messagePasser[takeMessageSize] = {'\0'};
+    std::timed_mutex messageMutex;
 
     // variables needed by the Raw Filters
     unsigned int invFactor; // inversion factor as determined by the maximum possible pixel magnitude
